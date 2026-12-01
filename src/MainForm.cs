@@ -74,6 +74,7 @@ namespace RemoteDictation
             Font = new Font("Microsoft YaHei UI", 10);
             NativeClipboard.Prepare();
             engine = new TransferEngine(new SystemTransferClipboard(), Native.Paste, Task.Delay);
+            engine.Trace = HoldTrace.Add;
 
             TableLayoutPanel layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(22, 18, 22, 14), BackColor = Background };
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40)); layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
@@ -366,10 +367,12 @@ namespace RemoteDictation
                 int first = pasteKey.SelectedIndex == 1 ? 1 : 0;
                 return new OneKeyOptions { PasteKeys = learned ? new[] { known } : new[] { first, 1 - first }, Learning = !learned, AppName = app,
                     PasteDelay = Math.Max(500, Math.Min(5000, settings.TextDelay)), RestoreClipboard = true };
-            }, delegate { return !engine.Busy; },
-            async delegate(string text, RemoteWindow destination, OneKeyOptions frozen, CancellationToken token)
+            }, delegate { return !engine.Busy || engine.Settling; },
+            async delegate(string text, RemoteWindow destination, OneKeyOptions frozen, CancellationToken token, Action pasted)
             {
-                int used = await engine.Deliver(Payloads.Text(text), destination, frozen.PasteDelay, frozen.PasteKeys, frozen.RestoreClipboard, token, true, probe);
+                int used;
+                try { used = await engine.Deliver(Payloads.Text(text), destination, frozen.PasteDelay, frozen.PasteKeys, frozen.RestoreClipboard, token, true, probe, pasted); }
+                finally { if (closeRequested && !Busy) BeginInvoke(new Action(Close)); }
                 HoldTrace.Add("paste app=" + frozen.AppName + " tried=" + string.Join("/", Array.ConvertAll(frozen.PasteKeys, delegate(int k) { return PasteKeyNames[k]; })) + " screenChanged=" + (used >= 0 ? PasteKeyNames[used] : "no") + " chars=" + text.Length);
                 if (used >= 0) { if (frozen.Learning) RememberPasteKey(frozen.AppName, used); return; }
                 // 没看到远端画面变化：可能没贴上。文字留着，提醒用户可以再贴或换粘贴键。

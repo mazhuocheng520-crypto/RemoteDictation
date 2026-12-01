@@ -173,7 +173,7 @@ UU 远程默认把 Windows 的 **Win 键** 映射成 Mac 的 Command，所以要
 
 ## 已知限制
 
-- 完整实测过的组合：Windows 本机 + 豆包输入法 + ToDesk / UU 远程 → 远端 Mac。其他输入法、远控软件的组合欢迎在 Issues 反馈。
+- 完整实测过的组合：Windows 本机 + 豆包输入法 + ToDesk / UU 远程 → 远端 Mac。其他输入法、远控软件的组合欢迎反馈：遇到 bug 提 [Issues](https://github.com/mazhuocheng520-crypto/RemoteDictation/issues)，使用问题和建议发到 [讨论区](https://github.com/mazhuocheng520-crypto/RemoteDictation/discussions)。
 - 远控画面里单独按住语音键超过约半秒会被当成听写；如果你经常在远端单独长按 Option/Alt，可以在托盘里临时暂停。
 - 按住 Alt 时点鼠标（Mac 上的 Option+点击）会被当成普通点击。
 - 粘贴依赖远控软件的剪贴板同步，同步慢的软件可在设置文件里调大 `TextDelay`（毫秒，默认 800）。

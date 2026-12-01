@@ -30,7 +30,13 @@ namespace RemoteDictation
             if (path == null || queue.IsEmpty) return;
             StringBuilder lines = new StringBuilder(); string line;
             while (queue.TryDequeue(out line)) lines.AppendLine(line);
-            try { if (!File.Exists(path) || new FileInfo(path).Length < 4 * 1024 * 1024) File.AppendAllText(path, lines.ToString(), new UTF8Encoding(false)); }
+            try
+            {
+                // 满 4 MB 就把旧的改名为 .old 再接着记（以前是满了就不再记，之后出问题查不到）。
+                if (File.Exists(path) && new FileInfo(path).Length >= 4 * 1024 * 1024)
+                { string old = path + ".old"; if (File.Exists(old)) File.Delete(old); File.Move(path, old); }
+                File.AppendAllText(path, lines.ToString(), new UTF8Encoding(false));
+            }
             catch { }
         }
     }
@@ -69,7 +75,7 @@ namespace RemoteDictation
         internal void Start()
         {
             if (thread != null) return;
-            thread = new Thread(Run) { IsBackground = true, Name = "RemoteHoldHook" };
+            thread = new Thread(Run) { IsBackground = true, Name = "RemoteHoldHook", Priority = ThreadPriority.Highest };
             thread.SetApartmentState(ApartmentState.STA); thread.Start();
             ready.WaitOne(3000);
             if (startError != null) throw new InvalidOperationException(startError);
@@ -251,7 +257,7 @@ namespace RemoteDictation
         internal readonly DictationFloat Surface = new DictationFloat();
         private readonly Func<RemoteWindow, OneKeyOptions> optionsFactory;
         private readonly Func<bool> canBegin;
-        private readonly Func<string, RemoteWindow, OneKeyOptions, CancellationToken, Task> deliver;
+        private readonly Func<string, RemoteWindow, OneKeyOptions, CancellationToken, Action, Task> deliver;
         private readonly bool testMode;
         private CancellationTokenSource cancellation;
         private RemoteWindow target;
@@ -259,7 +265,7 @@ namespace RemoteDictation
         private int textVersion, lastTriggeredSerial, lastEscapeSerial, triggers;
         private double changedAt, lastImeScan;
         private volatile bool disposing;
-        private bool enabled, composeLogged, textLogged, starting;
+        private bool enabled, composeLogged, textLogged, starting, silentHinted;
         private string lastImeWindows = "";
         internal event Action<bool> ActivityChanged;
         internal event Action<string, bool> StatusChanged;
@@ -271,7 +277,7 @@ namespace RemoteDictation
         internal int VoiceKey { set { if (hook != null) hook.VoiceKey = value; } }
 
         internal OneKeyController(Control owner, Func<RemoteWindow, OneKeyOptions> optionsFactory, Func<bool> canBegin,
-            Func<string, RemoteWindow, OneKeyOptions, CancellationToken, Task> deliver, Func<HoldSnapshot> testSnapshots = null)
+            Func<string, RemoteWindow, OneKeyOptions, CancellationToken, Action, Task> deliver, Func<HoldSnapshot> testSnapshots = null)
         {
             this.owner = owner; this.optionsFactory = optionsFactory; this.canBegin = canBegin; this.deliver = deliver;
             testMode = testSnapshots != null;
@@ -393,6 +399,10 @@ namespace RemoteDictation
                 {
                     // 按住时点了鼠标或按了别的键，且豆包还没开始：当作不是听写，安静撤回。
                     if (!input.Alone && nothingYet) { Abandon(Surface.Ready, false); return; }
+                    // 按住好几秒豆包还没开始听：别让人白说一大段（日志里有按住 43 秒一个字没进的）。
+                    if (nothingYet && input.Held && !silentHinted && now - session.StartedAt >= 2500)
+                    { silentHinted = true; HoldTrace.Add("ui ime-silent"); Surface.Status("豆包还没开始听写：松开，再按住语音键试一次", true, false); }
+                    if (silentHinted && !nothingYet) { silentHinted = false; Surface.Status("正在聆听 · 松开自动粘贴 · Esc 取消", false, false); }
                     if (!Surface.Ready && now - session.StartedAt > HoldPolicy.FocusGraceMilliseconds)
                     { if (nothingYet) Abandon(false, false); else Fail("本机听写框的焦点被切走，已停止自动粘贴。文字仍保留。"); return; }
                     if (now - session.StartedAt >= HoldPolicy.MaximumHoldMilliseconds) { Fail("单次听写达到 5 分钟，请确认文字后粘贴。"); return; }
@@ -429,7 +439,7 @@ namespace RemoteDictation
             { Surface.Review("上一次文字仍保留，请粘贴、手动编辑或丢弃后再开始。"); return false; }
             target = null; starting = true;
             session.Begin(HoldClock.Now, textVersion);
-            composeLogged = false; textLogged = false; lastImeWindows = "";
+            composeLogged = false; textLogged = false; silentHinted = false; lastImeWindows = "";
             Surface.Prepare("");
             bool switched = Native.GetForegroundWindow() == Surface.Handle;
             owner.BeginInvoke(new Action(delegate { FinishBegin(foreground); }));
@@ -473,23 +483,41 @@ namespace RemoteDictation
             try { destination.Activate(); } catch { }
             HoldTrace.Add("ui activate-target ok=" + (Native.GetForegroundWindow() == destination.Handle ? 1 : 0));
             Surface.Hide();
+            // 粘贴键一发出，剩下的只是看画面和还原剪贴板（约 2 秒）：先把会话交还，这时再按语音键能马上说下一句。
+            // 以前要等这 2 秒，期间按下会被忽略，得再按一次。
+            bool released = false;
+            Action pasted = delegate
+            {
+                if (released) return;
+                released = true;
+                session.Reset(); Surface.Editor.Clear(); Surface.Editor.ReadOnly = false;
+                if (cancellation == current) cancellation = null;
+                if (ActivityChanged != null) ActivityChanged(false);
+            };
             try
             {
-                await deliver(text, destination, frozen, current.Token);
-                session.Reset(); Surface.Editor.Clear();
+                await deliver(text, destination, frozen, current.Token, pasted);
+                if (!released) { session.Reset(); Surface.Editor.Clear(); }
                 Announce("已向原远控窗口发出粘贴指令，请在远端检查。", false);
             }
             catch (Exception error)
             {
-                session.Fail();
                 HoldTrace.Add("ui deliver-failed " + error.GetType().Name + ": " + error.Message);
-                if (!disposing) Surface.Review(error is OperationCanceledException ? "本次粘贴已取消，文字仍保留。" : error.Message);
-                Announce("自动粘贴未完成，文字仍保留在本机。", true);
+                if (!released)
+                {
+                    session.Fail();
+                    if (!disposing) Surface.Review(error is OperationCanceledException ? "本次粘贴已取消，文字仍保留。" : error.Message);
+                    Announce("自动粘贴未完成，文字仍保留在本机。", true);
+                }
             }
             finally
             {
-                current.Dispose(); cancellation = null; Surface.Editor.ReadOnly = false;
-                if (ActivityChanged != null) ActivityChanged(false);
+                current.Dispose(); if (cancellation == current) cancellation = null;
+                if (!released)
+                {
+                    Surface.Editor.ReadOnly = false;
+                    if (ActivityChanged != null) ActivityChanged(false);
+                }
             }
         }
         private void ManualPaste()

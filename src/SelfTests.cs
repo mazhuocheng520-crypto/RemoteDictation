@@ -275,6 +275,24 @@ namespace RemoteDictation
                 Assert(Throws(delegate { engine.Deliver("second", new FakeTarget(), 100, new[] { 0 }, false, CancellationToken.None).GetAwaiter().GetResult(); }), "Overlap accepted");
                 gate.SetResult(true); first.GetAwaiter().GetResult(); Assert(clipboard.Stages == 1 && !engine.Busy, "Concurrent staging");
             });
+            test("next transfer waits for the previous restore after the paste key is out", delegate
+            {
+                FakeClipboard clipboard = new FakeClipboard(); TaskCompletionSource<bool> gate = new TaskCompletionSource<bool>();
+                bool gating = false; int pastes = 0, released = 0;
+                TransferEngine engine = new TransferEngine(clipboard, delegate(int key) { pastes++; }, delegate(int ms) { return gating ? gate.Task : Task.FromResult(true); });
+                ManualResetEventSlim out1 = new ManualResetEventSlim(false);
+                Task first = engine.Deliver("first", new FakeTarget(), 100, new[] { 0 }, true, CancellationToken.None, false, null,
+                    delegate { released++; gating = true; out1.Set(); });
+                // 第一次停在“发完粘贴键后等还原”这一步
+                Assert(out1.Wait(5000), "Paste key never sent");
+                Assert(!first.IsCompleted && engine.Busy && engine.Settling && released == 1 && pastes == 1, "Not settling after paste");
+                Task second = engine.Deliver("second", new FakeTarget(), 100, new[] { 0 }, true, CancellationToken.None);
+                Assert(!second.IsCompleted && clipboard.Stages == 1, "Second transfer did not wait for restore");
+                gating = false; gate.SetResult(true);
+                first.GetAwaiter().GetResult(); second.GetAwaiter().GetResult();
+                Assert(released == 1 && pastes == 2 && clipboard.Stages == 2 && clipboard.Restores == 2 && (string)clipboard.Value == "before" && !engine.Busy && !engine.Settling,
+                    "Queued transfer broke restore order");
+            });
             test("hold-to-talk and tray defaults survive settings serialization", delegate
             {
                 Settings defaults = new Settings();
@@ -366,7 +384,7 @@ namespace RemoteDictation
                     remote.Show(main); FocusOwnedWindow(remote, null); await Task.Delay(150);
                     RemoteWindow original = RemoteWindow.Capture(remote.Handle, true);
                     controller = new OneKeyController(main, delegate(RemoteWindow w) { return new OneKeyOptions { PasteDelay = 800, PasteKeys = new[] { 0 } }; }, delegate { return true; },
-                        delegate(string text, RemoteWindow destination, OneKeyOptions options, CancellationToken token)
+                        delegate(string text, RemoteWindow destination, OneKeyOptions options, CancellationToken token, Action pasted)
                         {
                             Assert(destination.Handle == original.Handle, "Original target replaced");
                             delivered = text; transfers++; destination.Activate(); return Task.FromResult(0);

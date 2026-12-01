@@ -111,7 +111,11 @@ namespace RemoteDictation
         private readonly Func<int, Task> delay;
         private static int backupsInFlight;
         internal bool Busy { get; private set; }
+        // 粘贴键已发出，只剩看画面、还原剪贴板：这时可以开始下一句听写，下一次投递会先等这次还原完。
+        internal bool Settling { get; private set; }
+        private TaskCompletionSource<bool> idle;
         internal int BackupTimeoutMilliseconds = 5000;
+        internal Action<string> Trace;
         internal TransferEngine(ITransferClipboard clipboard, Action<int> paste, Func<int, Task> delay)
         { this.clipboard = clipboard; this.paste = paste; this.delay = delay; }
         // 写入剪贴板 → 激活原远控窗口 → 等远控软件同步 → 发粘贴键 → 等远端读取后还原原剪贴板。
@@ -119,12 +123,16 @@ namespace RemoteDictation
         //            变了就停，返回生效的那个键；都没看出变化返回 -1（调用方会提醒用户，文字保留）。不给 probe 时只发第一个并返回它。
         // allowRemoteEcho：远控软件同步剪贴板时可能把内容回写到本机（序号变了），这时按“仍是我们的”处理，见 StillOurs。
         internal async Task<int> Deliver(object payload, IDestination target, int waitMilliseconds, int[] pasteKeys, bool restoreAfter,
-            CancellationToken cancellation, bool allowRemoteEcho = false, IPasteProbe probe = null)
+            CancellationToken cancellation, bool allowRemoteEcho = false, IPasteProbe probe = null, Action pasted = null)
         {
+            // 上一次只剩核对和还原：等它把用户原来的剪贴板还原完再开始，这样这次备份到的一定是用户自己的内容。
+            if (Busy && Settling && idle != null) await idle.Task;
             if (Busy) throw new InvalidOperationException("正在同步，请等待本次完成。");
             if (target == null || !target.IsAlive) throw new InvalidOperationException("原远控窗口已关闭，请重新连接远端。");
             if (pasteKeys == null || pasteKeys.Length == 0) pasteKeys = new[] { 0 };
-            Busy = true;
+            Busy = true; Settling = false;
+            TaskCompletionSource<bool> done = idle = new TaskCompletionSource<bool>();
+            double started = HoldClock.Now;
             IDisposable backup = null; uint stagedSequence = 0; bool staged = false, succeeded = false; int used = -1;
             try
             {
@@ -132,11 +140,13 @@ namespace RemoteDictation
                 uint before = clipboard.Sequence;
                 // 先完整备份原剪贴板；备份不了就不粘贴（文字留在浮窗），保证原剪贴板一定能还原。
                 backup = await BackupWithin(BackupTimeoutMilliseconds);
+                Log("deliver backup ms=" + (HoldClock.Now - started).ToString("F0"));
                 cancellation.ThrowIfCancellationRequested();
                 if (before != clipboard.Sequence) throw new InvalidOperationException("备份期间剪贴板发生变化，已取消。");
                 try { stagedSequence = clipboard.Stage(payload, before); staged = true; }
                 catch (ClipboardMutationException error) { stagedSequence = error.Sequence; staged = true; throw; }
                 target.Activate();
+                Log("deliver staged+activated ms=" + (HoldClock.Now - started).ToString("F0") + " focused=" + (target.IsFocused ? 1 : 0));
                 // Foreground activation may finish on the following UI turn. Do not inject before it succeeds.
                 await delay(100);
                 Check(target, stagedSequence, allowRemoteEcho);
@@ -161,6 +171,9 @@ namespace RemoteDictation
                     }
                     object snapshot = probing ? probe.Capture(target) : null;
                     paste(pasteKeys[i]); succeeded = true;
+                    Log("deliver paste-sent ms=" + (HoldClock.Now - started).ToString("F0"));
+                    if (pasted != null && pasteKeys.Length == 1)
+                    { Settling = true; Action notify = pasted; pasted = null; try { notify(); } catch { } }
                     if (!probing || snapshot == null) { used = pasteKeys[i]; break; }
                     await delay(1500); waitedAfterPaste = true; // 远控画面回传有延迟，等够再判断，避免把慢到的第一次粘贴误算到下一种键上
                     if (probe.Changed(snapshot, target)) { used = pasteKeys[i]; break; }
@@ -185,9 +198,10 @@ namespace RemoteDictation
                         catch (Exception) { /* 还原失败时保留已写入的文字，并保留原始错误。 */ }
                     }
                 }
-                finally { try { if (backup != null) backup.Dispose(); } finally { Busy = false; } }
+                finally { try { if (backup != null) backup.Dispose(); } finally { Busy = false; Settling = false; done.TrySetResult(true); } }
             }
         }
+        private void Log(string text) { Action<string> trace = Trace; if (trace != null) trace(text); }
         // 序号没变 = 还是我们写的。序号变了、但剪贴板现在属于这个远控软件（或它的辅助进程）= 它在同步我们写的文字，也算我们的。
         // 只看“归谁”、不读内容：读内容可能触发远控软件“用到时才从远端取”的延迟渲染，最长卡 30 秒（UU 上实际发生过）。
         // 代价：如果你恰好在这 2 秒里在 Mac 上复制了新内容并被同步下来，会被还原覆盖。
