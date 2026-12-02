@@ -48,14 +48,14 @@ namespace RemoteDictation
     //         所以必须在这次“按下”送达之前（钩子回调里）就把前台切到本机听写框，再放行它。
     internal sealed class RemoteHoldHook : IDisposable
     {
-        private readonly Native.KeyboardProc keyboardCallback, mouseCallback;
+        private readonly Native.KeyboardProc keyboardCallback;
         private readonly object gate = new object();
         private readonly HoldSnapshot state = new HoldSnapshot();
         // 进程号会被系统复用，缓存 5 秒后重新判断。
         private readonly Dictionary<uint, KeyValuePair<bool, double>> remotePids = new Dictionary<uint, KeyValuePair<bool, double>>();
         private readonly ManualResetEvent ready = new ManualResetEvent(false);
         private Thread thread;
-        private IntPtr keyboardHook, mouseHook;
+        private IntPtr keyboardHook;
         private volatile bool stopping;
         private volatile int voiceKey = 0xA4;
         private string startError;
@@ -70,7 +70,7 @@ namespace RemoteDictation
         internal int Installs { get { return installs; } }
         internal int VoiceKey { get { return voiceKey; } set { voiceKey = value; lock (gate) { state.Held = false; state.Alone = false; } } }
 
-        internal RemoteHoldHook() { keyboardCallback = Keyboard; mouseCallback = Mouse; }
+        internal RemoteHoldHook() { keyboardCallback = Keyboard; }
 
         internal void Start()
         {
@@ -103,15 +103,13 @@ namespace RemoteDictation
             Remove();
             IntPtr module = Native.GetModuleHandle(null);
             keyboardHook = Native.SetWindowsHookEx(13, keyboardCallback, module, 0);
-            mouseHook = Native.SetWindowsHookEx(14, mouseCallback, module, 0);
             lastInstall = HoldClock.Now; installs++;
             if (installs > 1) HoldTrace.Add("hook reinstall #" + installs);
-            return keyboardHook != IntPtr.Zero && mouseHook != IntPtr.Zero;
+            return keyboardHook != IntPtr.Zero;
         }
         private void Remove()
         {
             if (keyboardHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(keyboardHook); keyboardHook = IntPtr.Zero; }
-            if (mouseHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(mouseHook); mouseHook = IntPtr.Zero; }
         }
         private void Maintain()
         {
@@ -211,17 +209,8 @@ namespace RemoteDictation
             catch { }
             return Native.CallNextHookEx(keyboardHook, code, message, data);
         }
-        private IntPtr Mouse(int code, IntPtr message, IntPtr data)
-        {
-            try
-            {
-                int kind = message.ToInt32();
-                if (code >= 0 && (kind == 0x201 || kind == 0x204 || kind == 0x207 || kind == 0x20B || kind == 0x20A))
-                    lock (gate) if (state.Held) state.Alone = false;
-            }
-            catch { }
-            return Native.CallNextHookEx(mouseHook, code, message, data);
-        }
+        // 以前还监听鼠标：按住语音键时点鼠标、滚滚轮就当成 Mac 的 Option+点击，撤回听写。
+        // 实际用起来滚一下滚轮听写就没了，1.1.1 起不再监听鼠标，听写中点鼠标、滚滚轮都不打断。
         public void Dispose()
         {
             stopping = true; Armed = false;
@@ -263,7 +252,7 @@ namespace RemoteDictation
         private RemoteWindow target;
         private OneKeyOptions options;
         private int textVersion, lastTriggeredSerial, lastEscapeSerial, triggers;
-        private double changedAt, lastImeScan;
+        private double changedAt, lastImeScan, lostFocusAt = -1, lastRefocus;
         private volatile bool disposing;
         private bool enabled, composeLogged, textLogged, starting, silentHinted;
         private string lastImeWindows = "";
@@ -403,8 +392,7 @@ namespace RemoteDictation
                     if (nothingYet && input.Held && !silentHinted && now - session.StartedAt >= 2500)
                     { silentHinted = true; HoldTrace.Add("ui ime-silent"); Surface.Status("豆包还没开始听写：松开，再按住语音键试一次", true, false); }
                     if (silentHinted && !nothingYet) { silentHinted = false; Surface.Status("正在聆听 · 松开自动粘贴 · Esc 取消", false, false); }
-                    if (!Surface.Ready && now - session.StartedAt > HoldPolicy.FocusGraceMilliseconds)
-                    { if (nothingYet) Abandon(false, false); else Fail("本机听写框的焦点被切走，已停止自动粘贴。文字仍保留。"); return; }
+                    if (!KeepFocus(now, nothingYet)) return;
                     if (now - session.StartedAt >= HoldPolicy.MaximumHoldMilliseconds) { Fail("单次听写达到 5 分钟，请确认文字后粘贴。"); return; }
                     if (HoldPolicy.Released(input.Held, now - input.UpAt))
                     {
@@ -414,8 +402,7 @@ namespace RemoteDictation
                     }
                     return;
                 }
-                if (!Surface.Ready && now - session.StartedAt > HoldPolicy.FocusGraceMilliseconds)
-                { Fail("本机听写框的焦点被切走，已停止自动粘贴。文字仍保留。"); return; }
+                if (!KeepFocus(now, nothingYet)) return;
                 if (session.Phase == HoldPhase.Finalizing)
                 {
                     // 又按住了语音键：豆包会继续往本机听写框里追加，松开后再一起判断。
@@ -430,6 +417,25 @@ namespace RemoteDictation
             }
             catch (Exception error) { Fail(error.Message); }
         }
+        // 听写还没结束时点了别的窗口：把听写框拉回前台，说完照样贴回原来的远控窗口。
+        // 连续 5 秒都拉不回来（比如弹出了管理员确认框）才停下，文字保留在听写框里。
+        private bool KeepFocus(double now, bool nothingYet)
+        {
+            if (Surface.Ready) { lostFocusAt = -1; return true; }
+            if (now - session.StartedAt <= HoldPolicy.FocusGraceMilliseconds) return true;
+            if (lostFocusAt < 0) lostFocusAt = now;
+            if (now - lostFocusAt > 5000)
+            {
+                if (nothingYet) Abandon(false, false); else Fail("听写框一直被别的窗口挡住，已停止自动粘贴。文字仍保留。");
+                return false;
+            }
+            if (now - lastRefocus >= 250)
+            {
+                lastRefocus = now; HoldTrace.Add("ui refocus");
+                try { Native.ActivateOwnWindow(Surface.Handle); Surface.Editor.Focus(); } catch { }
+            }
+            return true;
+        }
         // 按下瞬间只做最少的事（开会话、显示浮窗、切前台），让这次按下尽快放行给输入法；
         // 识别目标窗口身份、读取设置等放到随后的消息里完成（在下一次 Tick 之前执行）。
         private bool Begin(IntPtr foreground)
@@ -439,7 +445,7 @@ namespace RemoteDictation
             { Surface.Review("上一次文字仍保留，请粘贴、手动编辑或丢弃后再开始。"); return false; }
             target = null; starting = true;
             session.Begin(HoldClock.Now, textVersion);
-            composeLogged = false; textLogged = false; silentHinted = false; lastImeWindows = "";
+            composeLogged = false; textLogged = false; silentHinted = false; lastImeWindows = ""; lostFocusAt = -1;
             Surface.Prepare("");
             bool switched = Native.GetForegroundWindow() == Surface.Handle;
             owner.BeginInvoke(new Action(delegate { FinishBegin(foreground); }));

@@ -412,6 +412,9 @@ namespace RemoteDictation
                     fake.Held = true; fake.PressSerial++; fake.DownAt = HoldClock.Now; await Task.Delay(700);
                     Assert(c.TestPhase == HoldPhase.Listening, "Spurious key-up ended listening");
                     results.Add(new { name = "brief remote focus-loss key-up does not end listening", passed = true });
+                    FocusOwnedWindow(remote, null); await Task.Delay(800);
+                    Assert(c.TestPhase == HoldPhase.Listening && c.Surface.Ready, "Clicking another window ended dictation");
+                    results.Add(new { name = "clicking another window while dictating keeps listening and pulls the box back", passed = true });
                     c.Surface.Editor.Text = "远控按住听写隔离验证"; release();
                     await Task.Delay(1000); Assert(transfers == 0, "Delivered before text settled");
                     await Until(delegate { return transfers == 1 && !c.Busy; }, 5000);

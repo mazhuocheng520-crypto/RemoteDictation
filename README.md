@@ -53,7 +53,8 @@ RemoteDictation 把这个思路搬到了 **Windows 控制端**。Windows 上还�
 
 其他细节：
 
-- 只是**点一下** Alt、按 **Alt+其他键**、或按住时**点鼠标**，都不算听写，照常发给远端（Mac 上的 Option 组合键不受影响）。
+- 只是**点一下** Alt、或按 **Alt+其他键**，都不算听写，照常发给远端（Mac 上的 Option 组合键不受影响）。
+- 听写中滚滚轮、点了别的窗口都不会打断：听写框会自动回到前台，说完照样贴回原来的远控窗口；想取消按 Esc。
 - 说到一半按 **Esc** 取消，文字留在浮窗里，可以改完再点「粘贴到远端」。
 - 粘贴后看不到远端画面变化（可能没贴上）时，屏幕下方会弹出不抢焦点的提醒，可以「再贴一次」或「换一种粘贴键再贴」。
 - 粘贴完 2 秒后自动还原你原来的剪贴板。
@@ -180,7 +181,7 @@ UU 远程默认把 Windows 的 **Win 键** 映射成 Mac 的 Command，所以要
 
 - 完整实测过的组合：Windows 本机 + 豆包输入法 + ToDesk / UU 远程 → 远端 Mac。其他输入法、远控软件的组合欢迎反馈：遇到 bug 提 [Issues](https://github.com/mazhuocheng520-crypto/RemoteDictation/issues)，使用问题和建议发到 [讨论区](https://github.com/mazhuocheng520-crypto/RemoteDictation/discussions)。
 - 远控画面里单独按住语音键超过约半秒会被当成听写；如果你经常在远端单独长按 Option/Alt，可以在托盘里临时暂停。
-- 按住 Alt 时点鼠标（Mac 上的 Option+点击）会被当成普通点击。
+- 在远控画面里按住 Alt 点鼠标（Mac 上的 Option+点击）会被当成听写；要用 Option+点击，可以先在托盘里暂停听写。
 - 粘贴依赖远控软件的剪贴板同步，同步慢的软件可在设置文件里调大 `TextDelay`（毫秒，默认 800）。
 
 ## 致谢
