@@ -18,6 +18,7 @@ A free, open-source Windows tray app for using your local voice input (speech-to
 - 支持：ToDesk、UU 远程（已实测）；向日葵、RustDesk、AnyDesk、TeamViewer、Parsec、Windows 远程桌面、VNC、Splashtop、NoMachine（内置识别）；托盘可添加任意远控软件。
 - 输入法：任何“按住某键说话、松开出字”的语音输入法，推荐豆包输入法（自动读取其语音键）。
 - 粘贴键：UU 远程直接读取其“远控 macOS 按键映射”；其他软件首次粘贴时比较远控画面变化自动试出 Ctrl+V 或 Win+V 并记住。
+- 工作方式：用控制端（你面前这台）电脑的麦克风和输入法在本机识别，只把文字经剪贴板同步粘贴到被控端；被控端不用装输入法、不需要麦克风。与“两台都装输入法、各设快捷键”不同，后者听的是被控端的麦克风，远控软件不传声音。
 - 需要管理员权限（远控软件多以管理员运行）；开机自启用任务计划程序最高权限。
 - Mac 控制 Mac 请用原项目 DoubaoVoiceBridge：https://github.com/yupeng316888-create/DoubaoVoiceBridge
 
