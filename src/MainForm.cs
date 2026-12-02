@@ -388,6 +388,12 @@ namespace RemoteDictation
                 if (closeRequested && !Busy) BeginInvoke(new Action(Close));
                 if (!active) { trim.Stop(); trim.Start(); }
             };
+            probe.Exclude = delegate
+            {
+                IntPtr floating = oneKey == null ? IntPtr.Zero : oneKey.SurfaceHandle; Native.RECT r;
+                if (floating == IntPtr.Zero || !Native.IsWindowVisible(floating) || !Native.GetWindowRect(floating, out r)) return Rectangle.Empty;
+                return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+            };
             try { oneKey.Start(settings.DiagnosticLog); ApplyEnabled(); }
             catch (Exception error)
             {

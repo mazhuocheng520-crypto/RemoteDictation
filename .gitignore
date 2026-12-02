@@ -4,3 +4,4 @@ release/
 bridge-settings.json
 bridge-settings.json.bak
 hold-trace.log
+hold-trace.log.old

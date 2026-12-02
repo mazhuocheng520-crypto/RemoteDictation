@@ -252,7 +252,8 @@ namespace RemoteDictation
         private RemoteWindow target;
         private OneKeyOptions options;
         private int textVersion, lastTriggeredSerial, lastEscapeSerial, triggers;
-        private double changedAt, lastImeScan, lostFocusAt = -1, lastRefocus;
+        private double changedAt, lastImeScan, lostFocusAt = -1, lastRefocus, lastSilentCheck, phantomSince = -1;
+        private bool sawPhysicalDown, phantomLogged;
         private volatile bool disposing;
         private bool enabled, composeLogged, textLogged, starting, silentHinted;
         private string lastImeWindows = "";
@@ -260,10 +261,12 @@ namespace RemoteDictation
         internal event Action<string, bool> StatusChanged;
         internal event Action<RemoteWindow> TargetCaptured;
         internal bool Busy { get { return session.Active; } }
+        internal IntPtr SurfaceHandle { get; private set; }
         internal int Triggers { get { return triggers; } }
         internal int HookInstalls { get { return hook == null ? 0 : hook.Installs; } }
         internal bool Enabled { get { return enabled; } set { if (!value) Cancel("远控按住听写已关闭。"); enabled = value; if (hook != null) hook.Armed = value; } }
-        internal int VoiceKey { set { if (hook != null) hook.VoiceKey = value; } }
+        private int voiceKeyCode = 0xA4;
+        internal int VoiceKey { set { voiceKeyCode = value; if (hook != null) hook.VoiceKey = value; } }
 
         internal OneKeyController(Control owner, Func<RemoteWindow, OneKeyOptions> optionsFactory, Func<bool> canBegin,
             Func<string, RemoteWindow, OneKeyOptions, CancellationToken, Action, Task> deliver, Func<HoldSnapshot> testSnapshots = null)
@@ -276,7 +279,14 @@ namespace RemoteDictation
                 hook.PreSwitch = delegate(IntPtr foreground, int serial)
                 {
                     double deadline = HoldClock.Now + SwitchBudgetMilliseconds;
-                    return RunOnUi(delegate { return HoldClock.Now <= deadline && PreSwitch(foreground, serial); });
+                    return RunOnUi(delegate
+                    {
+                        if (HoldClock.Now > deadline) return false;
+                        bool switched = PreSwitch(foreground, serial);
+                        // 切完已经超时：监听那边已经把这次按下给了远控，浮窗不能再留着（否则抬起被本机拿走，Mac 上 Option 会卡住）。
+                        if (switched && HoldClock.Now > deadline) { HoldTrace.Add("ui switch-late"); RollBack(foreground); return false; }
+                        return switched;
+                    });
                 };
                 hook.ComboAbort = delegate { return RunOnUi(ComboAbort); };
             }
@@ -293,6 +303,7 @@ namespace RemoteDictation
             if (testMode) throw new InvalidOperationException("隔离测试不会安装全局监听。");
             if (diagnosticLog) HoldTrace.Init(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "hold-trace.log"));
             IntPtr created = Surface.Handle; created = Surface.Editor.Handle; // 预先建好窗口，按下时只需显示和切前台
+            SurfaceHandle = Surface.Handle;
             hook.Start(); enabled = true; hook.Armed = true;
         }
         // 在界面线程上同步执行，最多等 SwitchBudgetMilliseconds；超时就放弃（这次按下照常给远控）。
@@ -318,6 +329,25 @@ namespace RemoteDictation
             if (session.Phase != HoldPhase.Listening || Surface.Editor.Composing || textVersion != session.StartingTextVersion) return false;
             Abandon(true, false);
             return target != null && Native.GetForegroundWindow() == target.Handle;
+        }
+        // 豆包输入法听写时会显示一个声波小窗（ImeService 进程的 OimeVoiceWaveWindow）。别的输入法没有这个窗，按“没在听”处理。
+        private static bool ImeListening()
+        {
+            uint ime = 0;
+            foreach (Process process in Process.GetProcessesByName("ImeService")) { ime = (uint)process.Id; process.Dispose(); }
+            if (ime == 0) return false;
+            bool found = false;
+            Native.EnumWindows(delegate(IntPtr hwnd, IntPtr unused)
+            {
+                uint pid; Native.GetWindowThreadProcessId(hwnd, out pid);
+                if (pid == ime && Native.IsWindowVisible(hwnd))
+                {
+                    StringBuilder kind = new StringBuilder(64); Native.GetClassName(hwnd, kind, 64);
+                    if (kind.ToString() == "OimeVoiceWaveWindow") { found = true; return false; }
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
         }
         private void TraceImeWindows()
         {
@@ -382,22 +412,37 @@ namespace RemoteDictation
                 if (session.Phase == HoldPhase.Delivering || starting) return;
                 if (target == null || !target.IsAlive) { Fail("原远控窗口已关闭，听写已取消。"); return; }
                 bool nothingYet = !session.EverComposed && !Surface.Editor.Composing && textVersion == session.StartingTextVersion;
+                // 抬起被别的程序吞了（锁屏、管理员确认框等）：监听以为还按着，但键其实早松开了。超过半秒就按松开处理，
+                // 否则会一直卡在听写里、不停把浮窗拉回前台。
+                // 只在本次确实看到过“物理按下”时才判断（个别输入法会拦下按键，那样系统里看不到按下，就不做这个判断）。
+                bool held = input.Held, physical = !testMode && Native.KeyDown(voiceKeyCode);
+                if (physical) sawPhysicalDown = true;
+                if (held && !testMode && sawPhysicalDown && !physical)
+                {
+                    if (phantomSince < 0) phantomSince = now;
+                    else if (now - phantomSince > 500) { held = false; if (!phantomLogged) { phantomLogged = true; HoldTrace.Add("ui phantom-hold"); } }
+                }
+                else phantomSince = -1;
                 if (Surface.Editor.Composing) { session.EverComposed = true; if (!composeLogged) { composeLogged = true; HoldTrace.Add("ui composition-started"); } }
                 if (!textLogged && textVersion > session.StartingTextVersion) { textLogged = true; HoldTrace.Add("ui first-text len=" + Surface.Editor.TextLength); }
                 if (session.Phase == HoldPhase.Listening)
                 {
-                    // 按住时点了鼠标或按了别的键，且豆包还没开始：当作不是听写，安静撤回。
+                    // 按住时按了别的键（Mac 上的 Option 组合），且豆包还没开始：当作不是听写，安静撤回。
                     if (!input.Alone && nothingYet) { Abandon(Surface.Ready, false); return; }
                     // 按住好几秒豆包还没开始听：别让人白说一大段（日志里有按住 43 秒一个字没进的）。
-                    if (nothingYet && input.Held && !silentHinted && now - session.StartedAt >= 2500)
-                    { silentHinted = true; HoldTrace.Add("ui ime-silent"); Surface.Status("豆包还没开始听写：松开，再按住语音键试一次", true, false); }
+                    // 豆包自己的“正在听”声波窗还在，说明只是你还没开口，不提示。
+                    if (nothingYet && held && !silentHinted && now - session.StartedAt >= 2500 && now - lastSilentCheck >= 1000)
+                    {
+                        lastSilentCheck = now;
+                        if (!ImeListening()) { silentHinted = true; HoldTrace.Add("ui ime-silent"); Surface.Status("豆包还没开始听写：松开，再按住语音键试一次", true, false); }
+                    }
                     if (silentHinted && !nothingYet) { silentHinted = false; Surface.Status("正在聆听 · 松开自动粘贴 · Esc 取消", false, false); }
                     if (!KeepFocus(now, nothingYet)) return;
                     if (now - session.StartedAt >= HoldPolicy.MaximumHoldMilliseconds) { Fail("单次听写达到 5 分钟，请确认文字后粘贴。"); return; }
-                    if (HoldPolicy.Released(input.Held, now - input.UpAt))
+                    if (HoldPolicy.Released(held, input.Held ? HoldPolicy.ReleaseDebounceMilliseconds : now - input.UpAt))
                     {
                         // 只是点了一下 Alt：立刻回到远控。
-                        if (nothingYet && input.UpAt - input.DownAt < HoldPolicy.TapMilliseconds) { Abandon(true, false); return; }
+                        if (nothingYet && !input.Held && input.UpAt - input.DownAt < HoldPolicy.TapMilliseconds) { Abandon(true, false); return; }
                         if (session.Release(now)) { Surface.Organizing(); HoldTrace.Add("ui released heldMs=" + (input.UpAt - input.DownAt).ToString("F0")); }
                     }
                     return;
@@ -406,7 +451,7 @@ namespace RemoteDictation
                 if (session.Phase == HoldPhase.Finalizing)
                 {
                     // 又按住了语音键：豆包会继续往本机听写框里追加，松开后再一起判断。
-                    if (input.Held) return;
+                    if (held) { if (now - session.StartedAt >= HoldPolicy.MaximumHoldMilliseconds) Fail("单次听写达到 5 分钟，请确认文字后粘贴。"); return; }
                     FinishDecision decision = HoldPolicy.Decide(session.EverComposed, Surface.Editor.Composing, Surface.Editor.Text,
                         textVersion > session.StartingTextVersion, now - session.ReleasedAt, now - changedAt);
                     if (decision != FinishDecision.Wait) HoldTrace.Add("ui decision=" + decision + " len=" + Surface.Editor.TextLength + " composed=" + session.EverComposed);
@@ -442,12 +487,14 @@ namespace RemoteDictation
         {
             if (disposing || !canBegin()) return false;
             if (session.Phase == HoldPhase.Failed && Surface.Editor.TextLength > 0)
-            { Surface.Review("上一次文字仍保留，请粘贴、手动编辑或丢弃后再开始。"); return false; }
+            { Surface.ReviewQuiet("上一次文字仍保留，请粘贴、手动编辑或丢弃后再开始。"); return false; }
             target = null; starting = true;
             session.Begin(HoldClock.Now, textVersion);
-            composeLogged = false; textLogged = false; silentHinted = false; lastImeWindows = ""; lostFocusAt = -1;
+            composeLogged = false; textLogged = false; silentHinted = false; lastImeWindows = ""; lostFocusAt = -1; phantomSince = -1; sawPhysicalDown = false; phantomLogged = false;
             Surface.Prepare("");
             bool switched = Native.GetForegroundWindow() == Surface.Handle;
+            // 系统没让切到浮窗：这次按下会照常给远控，浮窗不能留着。
+            if (!switched && !testMode) { HoldTrace.Add("ui switch-refused"); RollBack(foreground); return false; }
             owner.BeginInvoke(new Action(delegate { FinishBegin(foreground); }));
             return switched;
         }
@@ -467,7 +514,12 @@ namespace RemoteDictation
             if (TargetCaptured != null) TargetCaptured(target);
             if (ActivityChanged != null) ActivityChanged(true);
         }
-        // 豆包没有开始听写（只是点了一下 Alt、Alt+其他键、按住时点鼠标）：不留痕迹地回到远控窗口。
+        private void RollBack(IntPtr foreground)
+        {
+            starting = false; session.Reset(); Surface.Editor.Clear(); Surface.Hide();
+            try { Native.ActivateForeign(foreground); } catch { }
+        }
+        // 豆包没有开始听写（只是点了一下 Alt、Alt+其他键）：不留痕迹地回到远控窗口。
         private void Abandon(bool returnFocus, bool announce)
         {
             bool ownFocus = Surface.Visible && Native.GetForegroundWindow() == Surface.Handle;
@@ -479,7 +531,7 @@ namespace RemoteDictation
         }
         private async void SendCurrent()
         {
-            string text = Surface.Editor.Text;
+            string text = Surface.Editor.Text.TrimEnd('\r', '\n');
             RemoteWindow destination = target; OneKeyOptions frozen = options;
             cancellation = new CancellationTokenSource();
             CancellationTokenSource current = cancellation;

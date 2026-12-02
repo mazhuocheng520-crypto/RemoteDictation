@@ -9,6 +9,8 @@ namespace RemoteDictation
         internal bool Composing { get; private set; }
         internal event Action CompositionFinished;
         internal bool TraceKeys;
+        // 输入法没发“组字结束”就被隐藏、切走时，这个标记会一直卡着；每次开始新的听写前清掉。
+        internal void ResetComposition() { Composing = false; }
         protected override void WndProc(ref Message message)
         {
             if (TraceKeys)

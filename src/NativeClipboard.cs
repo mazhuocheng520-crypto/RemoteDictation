@@ -227,8 +227,9 @@ namespace RemoteDictation
             if (changed)
             {
                 sequence = Native.GetClipboardSequenceNumber();
+                // 已经改过剪贴板了：不管哪种失败都用 ClipboardMutationException 报告，调用方才知道要还原。
                 if (GetClipboardOwner() != Owner)
-                    throw new InvalidOperationException("剪贴板已由其他程序更新，本次已取消。");
+                    throw new ClipboardMutationException("剪贴板已由其他程序更新，本次已取消。", sequence, failure);
                 if (failure != null) throw new ClipboardMutationException(failure.Message, sequence, failure);
             }
             if (failure != null) throw failure;

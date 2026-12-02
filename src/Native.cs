@@ -155,6 +155,30 @@ namespace RemoteDictation
             }, IntPtr.Zero);
             return found;
         }
+        // 已在运行的本程序实例的进程号（没有返回 0）。
+        internal static int RunningBridgeProcessId()
+        {
+            int found = 0;
+            EnumWindows(delegate(IntPtr hwnd, IntPtr unused)
+            {
+                if (!WindowTitle(hwnd).StartsWith("远控听写 · Windows", StringComparison.Ordinal)) return true;
+                uint pid; GetWindowThreadProcessId(hwnd, out pid);
+                try { using (Process process = Process.GetProcessById((int)pid)) if (process.ProcessName == "RemoteDictation" && pid != (uint)Process.GetCurrentProcess().Id) { found = (int)pid; return false; } }
+                catch (ArgumentException) { }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder name, ref int size);
+        // 能读管理员权限进程的路径（只要“有限查询”权限）。
+        internal static string ProcessPath(int pid)
+        {
+            IntPtr handle = OpenProcess(0x1000, false, pid); if (handle == IntPtr.Zero) return null;
+            try { StringBuilder name = new StringBuilder(1024); int size = name.Capacity; return QueryFullProcessImageName(handle, 0, name, ref size) ? name.ToString() : null; }
+            finally { CloseHandle(handle); }
+        }
         internal static int CountArmedBridges()
         {
             int count = 0;
@@ -274,10 +298,12 @@ namespace RemoteDictation
             if (testWindow || ownerProcessId <= 0) return false;
             if (ownerProcessId == ProcessId) return true;
             // 远控软件可能用辅助进程同步剪贴板，例如 GameViewerService、ToDesk_Service。
+            // 辅助进程名字不一定以主程序名开头，凡是认得出的远控软件进程都算它在同步。
             try
             {
                 using (Process owner = Process.GetProcessById(ownerProcessId))
-                    return !string.IsNullOrEmpty(ProcessName) && owner.ProcessName.StartsWith(ProcessName, StringComparison.OrdinalIgnoreCase);
+                    return !string.IsNullOrEmpty(ProcessName) && owner.ProcessName.StartsWith(ProcessName, StringComparison.OrdinalIgnoreCase)
+                        || ProviderForProcess(owner.ProcessName) != null;
             }
             catch { return false; }
         }

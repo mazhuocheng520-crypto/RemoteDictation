@@ -89,7 +89,8 @@ namespace RemoteDictation
             using (Graphics g = CreateGraphics()) scale = g.DpiX / 96f;
             Font = new Font("Microsoft YaHei UI", 9.5f);
 
-            Editor.Multiline = true; Editor.AcceptsReturn = true; Editor.ScrollBars = ScrollBars.None; Editor.WordWrap = true;
+            // 不接受回车：松开后顺手按的回车不会混进文字里，贴到远端终端时也不会变成“执行”。
+            Editor.Multiline = true; Editor.AcceptsReturn = false; Editor.ScrollBars = ScrollBars.None; Editor.WordWrap = true;
             Editor.BorderStyle = BorderStyle.None; Editor.BackColor = Background; Editor.ForeColor = TextColor;
             Editor.Font = new Font("Microsoft YaHei UI", 13f); Editor.ImeMode = ImeMode.On; Editor.AccessibleName = "远控听写本机文字"; Editor.TraceKeys = true;
             Controls.Add(Editor);
@@ -145,7 +146,7 @@ namespace RemoteDictation
         internal void Prepare(string destination)
         {
             this.destination = destination ?? "";
-            Editor.ReadOnly = false; Editor.Clear();
+            Editor.ReadOnly = false; Editor.Clear(); Editor.ResetComposition();
             mode = Mode.Listening; error = false; message = "正在聆听 · 松开自动粘贴 · Esc 取消";
             ApplyLayout();
             Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
@@ -172,6 +173,15 @@ namespace RemoteDictation
             Rectangle area = Screen.FromControl(this).WorkingArea;
             Location = new Point(Math.Max(area.Left, Math.Min(Left, area.Right - Width)), Math.Max(area.Top, Math.Min(Top, area.Bottom - Height - S(16))));
             Show(); Native.ActivateOwnWindow(Handle); Editor.Focus();
+        }
+        // 只显示、不抢焦点：按语音键时发现上一次文字还没处理，提醒一下，按键照常给远控（不会把话说进旧文字里）。
+        private bool quiet;
+        protected override bool ShowWithoutActivation { get { return quiet; } }
+        internal void ReviewQuiet(string text)
+        {
+            Editor.ReadOnly = false; mode = Mode.Review; message = text; error = true;
+            ApplyLayout();
+            if (!Visible) { quiet = true; try { Show(); } finally { quiet = false; } }
         }
         internal void Shutdown() { disposing = true; animation.Stop(); animation.Dispose(); Close(); Dispose(); }
 

@@ -41,7 +41,7 @@ namespace RemoteDictation
                 bool voiceReadable = DoubaoShortcut.TryRead(out detectedVoiceKey, out voiceMessage);
                 File.WriteAllText(args[1], new JavaScriptSerializer().Serialize(new {
                     appVersion = Version, executable = Assembly.GetExecutingAssembly().Location, elevated = AutoStart.Elevated,
-                    autoStart = AutoStart.Enabled, supportedRemoteWindows = windows.Count,
+                    autoStart = AutoStart.Enabled, autoStartPointsHere = AutoStart.PointsHere(), supportedRemoteWindows = windows.Count,
                     toDeskWindows = windows.FindAll(delegate(RemoteWindow item) { return item.ProviderName == "ToDesk"; }).Count,
                     holdArmedInstances = Native.CountArmedBridges(), holdTriggers = Native.CountHoldTriggers(),
                     doubaoVoiceConfigurationReadable = voiceReadable, detectedVoiceKeyIndex = detectedVoiceKey
@@ -68,8 +68,22 @@ namespace RemoteDictation
             // 手动双击启动且已设置开机自启时，改由计划任务以最高权限启动，不弹 UAC。
             if (args.Length == 0)
             {
+                // 正在运行的是别的文件夹里的另一份（通常是旧版）：先让它退出，换成这一份。
+                int runningPid = Native.RunningBridgeProcessId();
+                string runningPath = runningPid == 0 ? null : Native.ProcessPath(runningPid);
+                if (runningPath != null && !AutoStart.SamePath(runningPath, Assembly.GetExecutingAssembly().Location))
+                {
+                    Native.SignalRunningBridge(Native.WM_BRIDGE_EXIT);
+                    try { using (Process old = Process.GetProcessById(runningPid)) old.WaitForExit(8000); } catch { }
+                }
                 if (Native.SignalRunningBridge(Native.WM_BRIDGE_SHOW)) return 0;
-                if (!AutoStart.Elevated && AutoStart.Enabled && AutoStart.RunNow()) return 0;
+                if (!AutoStart.Elevated && AutoStart.Enabled)
+                {
+                    // 开机自启任务指向的就是这一份：交给任务以最高权限启动，不弹 UAC。
+                    // 指向别处（比如下载了新版放到新文件夹）：不能去启动旧版，改为请求管理员权限运行这一份，启动后会把任务改指向这里。
+                    if (AutoStart.PointsHere()) { if (AutoStart.RunNow()) return 0; }
+                    else if (AutoStart.RelaunchElevated()) return 0;
+                }
             }
             bool created; Mutex mutex;
             try { mutex = new Mutex(true, "Local\\RemoteDictation.v1", out created); }
@@ -140,10 +154,38 @@ namespace RemoteDictation
                 try
                 {
                     string xml;
-                    if (Schtasks("/Query /TN " + TaskName + " /XML", out xml) == 0 && !xml.Contains("<Priority>4</Priority>")) Enable(); // 导出的 XML 省略默认值 7，所以按“不是 4”判断
+                    // 优先级不是 4（导出的 XML 省略默认值 7），或任务指向的不是正在运行的这一份（换了文件夹的新版），都重建任务。
+                    if (Schtasks("/Query /TN " + TaskName + " /XML", out xml) == 0 && (!xml.Contains("<Priority>4</Priority>") || !SamePath(TaskCommand(xml), CurrentExe))) Enable();
                 }
                 catch { }
             });
+        }
+        private static string CurrentExe { get { return Assembly.GetExecutingAssembly().Location; } }
+        private static string TaskCommand(string xml)
+        {
+            int start = xml.IndexOf("<Command>", StringComparison.Ordinal), end = xml.IndexOf("</Command>", StringComparison.Ordinal);
+            if (start < 0 || end <= start) return "";
+            return System.Net.WebUtility.HtmlDecode(xml.Substring(start + 9, end - start - 9).Trim().Trim('"'));
+        }
+        internal static bool SamePath(string a, string b)
+        {
+            try { return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
+        }
+        internal static bool PointsHere()
+        {
+            string xml;
+            if (Schtasks("/Query /TN " + TaskName + " /XML", out xml) != 0) return false;
+            return SamePath(TaskCommand(xml), CurrentExe);
+        }
+        internal static bool RelaunchElevated()
+        {
+            try
+            {
+                using (Process.Start(new ProcessStartInfo(CurrentExe) { UseShellExecute = true, Verb = "runas", WorkingDirectory = Path.GetDirectoryName(CurrentExe) })) { }
+                return true;
+            }
+            catch { return false; } // 用户在 UAC 里点了“否”：照常以普通权限运行
         }
         private static int Schtasks(string arguments) { string unused; return Schtasks(arguments, out unused); }
         private static int Schtasks(string arguments, out string output)

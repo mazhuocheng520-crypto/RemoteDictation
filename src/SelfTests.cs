@@ -231,11 +231,11 @@ namespace RemoteDictation
             });
             test("slow clipboard backup times out without touching the clipboard", delegate
             {
-                FakeClipboard clipboard = new FakeClipboard { BackupDelay = 400 }; int pastes = 0;
+                FakeClipboard clipboard = new FakeClipboard { BackupDelay = 2500 }; int pastes = 0; // 留足余量：沙盒里刚启动时计时器很慢
                 TransferEngine engine = new TransferEngine(clipboard, delegate(int key) { pastes++; }, CompletedDelay) { BackupTimeoutMilliseconds = 50 };
                 Assert(Throws(delegate { engine.Deliver("text", new FakeTarget(), 800, new[] { 0 }, true, CancellationToken.None, true).GetAwaiter().GetResult(); }), "Slow backup not bounded");
                 Assert(Throws(delegate { engine.Deliver("text", new FakeTarget(), 800, new[] { 0 }, true, CancellationToken.None, true).GetAwaiter().GetResult(); }), "Second backup started while the first still holds the clipboard");
-                Thread.Sleep(600);
+                Thread.Sleep(2800);
                 Assert(pastes == 0 && clipboard.Stages == 0 && !engine.Busy, "Clipboard changed after backup timeout");
             });
             test("failed restore after a sent paste is not reported as a failed paste", delegate
@@ -244,6 +244,24 @@ namespace RemoteDictation
                 TransferEngine engine = new TransferEngine(clipboard, delegate(int key) { pastes++; }, CompletedDelay);
                 engine.Deliver("text", new FakeTarget(), 800, new[] { 0 }, true, CancellationToken.None).GetAwaiter().GetResult();
                 Assert(pastes == 1 && !engine.Busy, "Restore failure turned success into failure");
+            });
+            test("focus lost after the first paste key: no second key, no error, original clipboard restored", delegate
+            {
+                FakeClipboard clipboard = new FakeClipboard(); FakeTarget target = new FakeTarget(); List<int> sent = new List<int>();
+                FakeProbe probe = new FakeProbe(); probe.WorksWith = 1;
+                TransferEngine engine = new TransferEngine(clipboard, delegate(int key) { sent.Add(key); probe.Last = key; target.Focused = false; }, CompletedDelay);
+                int used = engine.Deliver("text", target, 800, new[] { 0, 1 }, true, CancellationToken.None, true, probe).GetAwaiter().GetResult();
+                Assert(used == -1 && sent.Count == 1 && (string)clipboard.Value == "before" && clipboard.Restores == 1 && !engine.Busy, "Clipboard not restored after a mid-delivery problem");
+            });
+            test("a restore that fails is retried on the next delivery with the original backup", delegate
+            {
+                FakeClipboard clipboard = new FakeClipboard { RestoreFails = true };
+                TransferEngine engine = new TransferEngine(clipboard, delegate(int key) { }, CompletedDelay);
+                engine.Deliver("first", new FakeTarget(), 800, new[] { 0 }, true, CancellationToken.None).GetAwaiter().GetResult();
+                Assert((string)clipboard.Value == "first", "Setup: restore should have failed");
+                clipboard.RestoreFails = false;
+                engine.Deliver("second", new FakeTarget(), 800, new[] { 0 }, true, CancellationToken.None).GetAwaiter().GetResult();
+                Assert((string)clipboard.Value == "before" && clipboard.Restores == 1, "Original clipboard lost after a failed restore");
             });
             test("partial clipboard write failure restores original owned generation", delegate
             {
